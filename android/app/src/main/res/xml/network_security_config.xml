@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="true">pushnotifications.pusher.com</domain>
+        <domain includeSubdomains="true">1524bc9a-fe1e-4a13-9468-ae5e107c8317.pushnotifications.pusher.com</domain>
+    </domain-config>
+</network-security-config>
