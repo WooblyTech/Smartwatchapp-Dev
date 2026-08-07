@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { View, Text, TouchableOpacity, ScrollView, Alert, ActivityIndicator, BackHandler, Animated } from 'react-native';
+import { View, Text, TouchableOpacity, ScrollView, Alert, ActivityIndicator, BackHandler, Animated, AppState } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { getAndroidId } from '../utils/deviceUtils';
 import ApiService from '../services/api';
@@ -10,6 +10,16 @@ import ScreenWake from '../services/screenWake';
 import Swipeable from 'react-native-gesture-handler/Swipeable';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import LogoutIcon from '../assets/icons/LogoutIcon';
+import { useResponsive } from '../utils/responsive';
+
+const NOTIFICATIONS_STORAGE_KEY = 'active_notifications';
+const MAX_NOTIFICATION_MS = 10 * 60 * 1000; // notifications live at most 10 minutes
+
+// Backstop poll intervals. FCM push is the primary path, so polling only needs
+// to be frequent when something is actually in flight.
+const POLL_ACTIVE_MS = 60 * 1000;      // calls on screen — stay in sync
+const POLL_IDLE_MS = 5 * 60 * 1000;    // nothing pending — save battery
+const POLL_RECOVER_MS = 20 * 1000;     // offline — retry sooner to recover
 
 interface DashboardScreenProps {
   navigation: any;
@@ -49,14 +59,23 @@ interface Notification {
 const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, route }) => {
   console.log('DashboardScreen: Component rendered');
   console.log('DashboardScreen: Route params:', route.params);
-  
+
+  const r = useResponsive();
   const [isLoggingOut, setIsLoggingOut] = useState(false);
   const [notifications, setNotifications] = useState<Notification[]>([]);
   const [notificationTimers, setNotificationTimers] = useState<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const [flashNotification, setFlashNotification] = useState<Notification | null>(null);
   const [flashNotificationTimer, setFlashNotificationTimer] = useState<ReturnType<typeof setTimeout> | null>(null);
   const [serverName, setServerName] = useState<string>('Server');
+  // Connection health: a server must be able to tell "nothing pending" apart
+  // from "the connection is dead", otherwise a silent watch looks identical to
+  // a working one and calls get missed.
+  const [isOffline, setIsOffline] = useState(false);
   const processedNotificationIdsRef = useRef<Set<string>>(new Set());
+  const notificationsRef = useRef<Notification[]>([]);
+  // Mirrored into refs so the polling loop reads current values without being
+  // torn down and rebuilt on every state change.
+  const isOfflineRef = useRef(false);
 
   // Helper function to format relative time
   const getRelativeTime = (timestamp: number) => {
@@ -112,6 +131,129 @@ const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, route }) 
     }, 60000); // Update every minute
 
     return () => clearInterval(interval);
+  }, []);
+
+  // Persist the notification list whenever it changes so it survives app restarts.
+  useEffect(() => {
+    notificationsRef.current = notifications;
+    AsyncStorage.setItem(NOTIFICATIONS_STORAGE_KEY, JSON.stringify(notifications)).catch(() => {});
+  }, [notifications]);
+
+  useEffect(() => {
+    isOfflineRef.current = isOffline;
+  }, [isOffline]);
+
+  // Restore saved notifications on mount, dropping any past the 10-min window.
+  const restorePersistedNotifications = async () => {
+    try {
+      const raw = await AsyncStorage.getItem(NOTIFICATIONS_STORAGE_KEY);
+      if (!raw) return;
+      const saved: Notification[] = JSON.parse(raw);
+      const now = Date.now();
+      const valid = saved.filter(n => now - n.timestamp < MAX_NOTIFICATION_MS);
+      valid.forEach(n => {
+        processedNotificationIdsRef.current.add(n.id);
+        scheduleNotificationRemoval(n.id, MAX_NOTIFICATION_MS - (now - n.timestamp));
+      });
+      if (valid.length) {
+        setNotifications(prev => {
+          const merged = [...valid];
+          prev.forEach(p => { if (!merged.some(m => m.id === p.id)) merged.push(p); });
+          return merged.sort((a, b) => b.timestamp - a.timestamp);
+        });
+      }
+    } catch (error) {
+      console.error('DashboardScreen: Error restoring persisted notifications:', error);
+    }
+  };
+
+  // Drain notifications that arrived natively while the app was closed/backgrounded.
+  const drainPendingNotifications = async (silent: boolean) => {
+    try {
+      const pending = await FCMService.consumePendingNotifications();
+      pending.forEach(n => handleNewNotification(n, { silent }));
+    } catch (error) {
+      console.error('DashboardScreen: Error draining pending notifications:', error);
+    }
+  };
+
+  // Fetch the authoritative active-notifications list from the backend. This is
+  // the source of truth: it guarantees the dashboard is accurate even if an FCM
+  // push was never captured (app killed / OEM throttling / notification-payload
+  // shown by the system). Runs silently — these items already alerted on arrival.
+  const fetchActiveNotifications = async () => {
+    try {
+      const deviceId = route.params?.androidId || (await getAndroidId());
+      if (!deviceId) return;
+
+      const res = await ApiService.getActiveNotifications(deviceId);
+      if (!res?.success || !Array.isArray(res.notifications)) {
+        setIsOffline(true);
+        return;
+      }
+      setIsOffline(false);
+
+      res.notifications.forEach((item: any) => {
+        handleNewNotification(
+          {
+            title: item.title,
+            body: item.body,
+            from: 'server',
+            timestamp: item.timestamp,
+            data: {
+              ...(item.data || {}),
+              notification_id: String(item.id),
+              call_type: item.call_type,
+              priority: item.priority,
+              table_number: item.table_number,
+            },
+          },
+          { silent: true }
+        );
+      });
+    } catch (error) {
+      console.error('DashboardScreen: Error fetching active notifications:', error);
+      setIsOffline(true);
+    }
+  };
+
+  // Re-check native queue + backend every time the app returns to the foreground,
+  // plus a periodic refresh while open so the list stays authoritative.
+  useEffect(() => {
+    restorePersistedNotifications();
+    drainPendingNotifications(true);
+    fetchActiveNotifications();
+
+    const sub = AppState.addEventListener('change', (state) => {
+      if (state === 'active') {
+        console.log('DashboardScreen: App foregrounded — syncing notifications');
+        drainPendingNotifications(false);
+        fetchActiveNotifications();
+      }
+    });
+
+    // Adaptive polling. FCM is the primary delivery path — this poll is only a
+    // backstop, so it runs often while calls are in flight (or while offline,
+    // to recover quickly) and backs off when idle to save battery.
+    let timer: ReturnType<typeof setTimeout>;
+    const scheduleNext = () => {
+      const busy = notificationsRef.current.length > 0;
+      const delay = isOfflineRef.current
+        ? POLL_RECOVER_MS
+        : busy
+        ? POLL_ACTIVE_MS
+        : POLL_IDLE_MS;
+      timer = setTimeout(async () => {
+        await fetchActiveNotifications();
+        scheduleNext();
+      }, delay);
+    };
+    scheduleNext();
+
+    return () => {
+      sub.remove();
+      clearTimeout(timer);
+    };
   }, []);
 
   // Initialize FCM and subscribe to topics
@@ -183,18 +325,9 @@ const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, route }) 
       const topics = FCMService.getSubscribedTopics();
       console.log('DashboardScreen: Subscribed to topics:', topics);
 
-      // Recover notification payload captured while app was closed.
-      const pendingNotification = await FCMService.consumePendingNotification();
-      if (pendingNotification) {
-        console.log('DashboardScreen: Processing pending startup notification:', pendingNotification);
-        handleNewNotification(pendingNotification);
-      }
-      
-      // Load some initial notifications for testing
-     
-     
-     // loadDummyNotifications();
-      
+      // Recover ALL notification payloads captured while the app was closed.
+      await drainPendingNotifications(false);
+
     } catch (error) {
       console.error('DashboardScreen: Error initializing FCM:', error);
     }
@@ -242,9 +375,9 @@ const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, route }) 
     
     setNotifications(notifications);
     
-    // Set timers for auto-removal (5 minutes from now)
+    // Set 10-min removal timers for dummy notifications
     notifications.forEach(notification => {
-      const timeUntilRemoval = (5 * 60 * 1000) - (now - notification.timestamp);
+      const timeUntilRemoval = MAX_NOTIFICATION_MS - (now - notification.timestamp);
       if (timeUntilRemoval > 0) {
         scheduleNotificationRemoval(notification.id, timeUntilRemoval);
       }
@@ -271,6 +404,8 @@ const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, route }) 
 
   const removeNotification = (notificationId: string) => {
     setNotifications(prev => prev.filter(notif => notif.id !== notificationId));
+    // Also dismiss the flash card if it's showing this notification.
+    setFlashNotification(prev => (prev?.id === notificationId ? null : prev));
     setNotificationTimers(prev => {
       const newTimers = new Map(prev);
       const timer = newTimers.get(notificationId);
@@ -282,20 +417,32 @@ const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, route }) 
     });
   };
 
-  const handleNewNotification = (notification: any) => {
+  const handleNewNotification = (notification: any, options?: { silent?: boolean }) => {
     console.log('DashboardScreen: Processing new notification:', notification);
-    
+
     const now = Date.now();
-    
+    // Preserve the original arrival time if the payload carried one (so the
+    // 10-min expiry is measured from when it actually arrived, not when drained).
+    const arrivedAt = Number(
+      notification.data?.sent_at || notification.data?.timestamp || notification.timestamp
+    ) || now;
+
     const notificationId =
       notification.data?.notification_id ||
       notification.data?.['google.message_id'] ||
       notification.notification_id ||
       notification['google.message_id'] ||
-      `${notification.title || 'notification'}-${now}`;
+      `${notification.title || 'notification'}-${arrivedAt}`;
 
     if (processedNotificationIdsRef.current.has(notificationId)) {
       console.log('DashboardScreen: Skipping duplicate notification:', notificationId);
+      return;
+    }
+
+    // Drop notifications that are already older than the 10-minute window.
+    const age = now - arrivedAt;
+    if (age >= MAX_NOTIFICATION_MS) {
+      console.log('DashboardScreen: Skipping expired notification:', notificationId);
       return;
     }
     processedNotificationIdsRef.current.add(notificationId);
@@ -309,23 +456,21 @@ const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, route }) 
     } else if (notification.data?.call_type === 'info' || notification.title?.toLowerCase().includes('info')) {
       type = 'info';
     }
-    
-    // CRITICAL: Trigger vibration and screen wake based on notification type
-    // This ensures notifications are noticed even when screen is off
-    if (type === 'urgent') {
-      console.log('DashboardScreen: Triggering URGENT alerts - vibration + screen wake');
-      NotificationAlerts.vibrateUrgent();
-      ScreenWake.wakeForUrgent(); // Wake screen for 60 seconds
-    } else if (type === 'normal') {
-      console.log('DashboardScreen: Triggering NORMAL alerts - vibration + screen wake');
-      NotificationAlerts.vibrateNormal();
-      ScreenWake.wakeForNormal(); // Wake screen for 30 seconds
-    } else {
-      console.log('DashboardScreen: Triggering INFO alerts - subtle vibration');
-      NotificationAlerts.vibrateInfo();
-      ScreenWake.wakeForInfo(); // Wake screen for 15 seconds
+
+    // Trigger vibration and screen wake — but not for old items replayed on resume.
+    if (!options?.silent) {
+      if (type === 'urgent') {
+        NotificationAlerts.vibrateUrgent();
+        ScreenWake.wakeForUrgent();
+      } else if (type === 'normal') {
+        NotificationAlerts.vibrateNormal();
+        ScreenWake.wakeForNormal();
+      } else {
+        NotificationAlerts.vibrateInfo();
+        ScreenWake.wakeForInfo();
+      }
     }
-    
+
     // Create new notification object
     const newNotif: Notification = {
       id: notificationId,
@@ -333,40 +478,25 @@ const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, route }) 
       body: notification.body,
       message: notification.title || notification.body || 'New notification',
       table: notification.data?.table_number || notification.data?.table_id || 'N/A',
-      time: 'Just now',
+      time: getRelativeTime(arrivedAt),
       type: type,
-      timestamp: now,
+      timestamp: arrivedAt,
       data: notification.data || {},
       from: notification.from,
     };
-    
-    console.log('DashboardScreen: Showing flash notification:', newNotif);
-    
-    // Show flash notification for 15 seconds
-    setFlashNotification(newNotif);
-    
-    // After 5 seconds, hide flash and add to dashboard list
-    const timer = setTimeout(() => {
-      console.log('DashboardScreen: Moving notification to dashboard list');
-      setFlashNotification(null);
-      setFlashNotificationTimer(null);
-      
-      // Add to dashboard notifications list
-      setNotifications(prev => {
-        const updated = [newNotif, ...prev].sort((a, b) => b.timestamp - a.timestamp);
-        return updated;
-      });
-      
-      // Schedule automatic removal after 20 minutes
-      scheduleNotificationRemoval(newNotif.id, 10 * 60 * 1000); // 10 minutes
-    }, 5000); // 15 seconds flash display
-    
-    // Store timer so it can be cleared if notification is tapped
-    setFlashNotificationTimer(timer);
-    
-    // Optional: Log for urgent notifications
-    if (newNotif.type === 'urgent') {
-      console.log('DashboardScreen: Urgent notification received');
+
+    // ALWAYS add to the persistent list immediately so it is never lost.
+    setNotifications(prev => {
+      if (prev.some(n => n.id === notificationId)) return prev;
+      return [newNotif, ...prev].sort((a, b) => b.timestamp - a.timestamp);
+    });
+
+    // Schedule removal at the 10-minute mark (measured from arrival time).
+    scheduleNotificationRemoval(notificationId, MAX_NOTIFICATION_MS - age);
+
+    // Show the flash takeover card for fresh notifications only.
+    if (!options?.silent) {
+      setFlashNotification(newNotif);
     }
   };
 
@@ -377,26 +507,11 @@ const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, route }) 
 
   const handleFlashNotificationTap = () => {
     if (!flashNotification) return;
-    
-    console.log('DashboardScreen: Flash notification tapped - moving to dashboard immediately');
-    
-    // Clear the auto-move timer
-    if (flashNotificationTimer) {
-      clearTimeout(flashNotificationTimer);
-      setFlashNotificationTimer(null);
-    }
-    
-    // Add to dashboard notifications list
-    setNotifications(prev => {
-      const updated = [flashNotification, ...prev].sort((a, b) => b.timestamp - a.timestamp);
-      return updated;
-    });
-    
-    // Schedule automatic removal after 20 minutes
-    scheduleNotificationRemoval(flashNotification.id, 10 * 60 * 1000); // 10 minutes
-    
-    // Clear flash notification
+    // The notification is already in the persistent list — tapping just
+    // dismisses the full-screen takeover card.
+    console.log('DashboardScreen: Flash notification dismissed');
     setFlashNotification(null);
+    setFlashNotificationTimer(null);
   };
 
   const handleLogout = () => {
@@ -470,15 +585,15 @@ const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, route }) 
 
   const handleNotificationPress = (notification: Notification) => {
     console.log('DashboardScreen: Notification card pressed:', notification.id);
-    
-    // Build detailed info string
+
+    // View-only. Tapping must never remove the call — it stays for the full
+    // 10 minutes so a server can re-read it.
     let details = '';
-    
     if (notification.title) details += `Title: ${notification.title}\n`;
     if (notification.body) details += `Message: ${notification.body}\n`;
     if (notification.table && notification.table !== 'N/A') details += `Table: ${notification.table}\n`;
     if (notification.time) details += `Time: ${notification.time}`;
-    
+
     Alert.alert('Notification Details', details.trim(), [{ text: 'Close' }]);
   };
 
@@ -520,66 +635,99 @@ const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, route }) 
       extrapolate: 'clamp',
     });
 
+    // Delete is a real button: the notification is only removed when this is
+    // actually tapped. Previously the swipe itself deleted it (via
+    // onSwipeableOpen), so the card vanished before you could press anything.
     return (
       <View className="justify-center items-end">
-        <Animated.View
-          className="bg-red-500 justify-center items-center px-6 rounded-2xl my-2"
-          style={{ transform: [{ scale }] }}
+        <TouchableOpacity
+          onPress={() => handleSwipeDelete(notificationId)}
+          activeOpacity={0.7}
         >
-          <Text className="text-white text-lg font-bold">🗑️ Delete</Text>
-        </Animated.View>
+          <Animated.View
+            className="bg-red-500 justify-center items-center"
+            style={{
+              transform: [{ scale }],
+              paddingHorizontal: r.s(20),
+              paddingVertical: r.s(12),
+              borderRadius: r.s(16),
+              marginVertical: r.s(8),
+            }}
+          >
+            <Text
+              className="text-white font-bold"
+              style={{ fontSize: r.f(15), width: r.s(90), textAlign: 'center' }}
+              allowFontScaling={false}
+            >
+              🗑️ Delete
+            </Text>
+          </Animated.View>
+        </TouchableOpacity>
       </View>
     );
   };
 
   return (
-    <GestureHandlerRootView className="flex-1">
-    <View className="flex-1 bg-black">
+    <GestureHandlerRootView className="flex-1 w-full">
+    <View className="flex-1 bg-black w-full">
       {/* Header with Logout */}
-      <View className="bg-black border-b border-gold px-4 py-3 flex-row items-center justify-between">
-        <View>
-          <Text className="text-gold text-lg font-bold">
+      <View
+        className="bg-black border-b border-gold flex-row items-center justify-between w-full"
+        style={{ paddingHorizontal: r.edge, paddingTop: r.s(10), paddingBottom: r.s(10) }}
+      >
+        <View style={{ flex: 1, minWidth: 0 }}>
+          <Text className="text-gold font-bold" style={{ fontSize: r.f(15) }} numberOfLines={1}>
             {serverName}
           </Text>
-          <Text className="text-gray-400 text-sm">
+          <Text className="text-gray-400" style={{ fontSize: r.f(12) }} allowFontScaling={false}>
             {notifications.length} Active Notification{notifications.length !== 1 ? 's' : ''}
           </Text>
         </View>
-        
+
         <TouchableOpacity
           onPress={handleLogout}
           activeOpacity={0.8}
           disabled={isLoggingOut}
-          className="bg-gold rounded-xl px-3 py-2 flex-row items-center justify-center"
+          className="bg-gold flex-row items-center justify-center"
+          style={{ borderRadius: r.s(12), paddingHorizontal: r.s(12), paddingVertical: r.s(8), marginLeft: r.s(8) }}
         >
           {isLoggingOut ? (
             <ActivityIndicator size="small" color="#000000" />
           ) : (
-            <LogoutIcon color="#000000" size={20} />
+            <LogoutIcon color="#000000" size={r.s(20)} />
           )}
         </TouchableOpacity>
       </View>
 
       {/* Flash Notification Card - Tap to move to dashboard */}
       {flashNotification && (
-        <View className="absolute top-20 left-4 right-4 z-50">
-          <TouchableOpacity 
-            onPress={handleFlashNotificationTap}
-            activeOpacity={0.9}
-          >
-            <View className="bg-black border-4 border-gold rounded-3xl p-6 items-center justify-center shadow-2xl">
+        <View
+          className="absolute z-50"
+          style={{ top: r.hp(22), left: r.edge, right: r.edge }}
+        >
+          <TouchableOpacity onPress={handleFlashNotificationTap} activeOpacity={0.9}>
+            <View
+              className="bg-black border-gold items-center justify-center shadow-2xl"
+              style={{ borderWidth: r.s(4), borderRadius: r.s(24), padding: r.s(20) }}
+            >
               {/* Notification Title */}
-              <Text className="text-gold text-2xl font-bold mb-4 text-center" numberOfLines={2} ellipsizeMode="tail">
+              <Text
+                className="text-gold font-bold"
+                style={{ fontSize: r.f(18), marginBottom: r.s(12), width: '100%', textAlign: 'center' }}
+                numberOfLines={3}
+                allowFontScaling={false}
+              >
                 {flashNotification.title || flashNotification.message}
               </Text>
-              
+
               {/* Table Number */}
-              <Text 
-                className="text-white text-4xl font-bold" 
-                numberOfLines={1} 
-                ellipsizeMode="tail"
+              <Text
+                className="text-white font-bold"
+                style={{ fontSize: r.f(30), width: '100%', textAlign: 'center' }}
+                numberOfLines={1}
                 adjustsFontSizeToFit
                 minimumFontScale={0.5}
+                allowFontScaling={false}
               >
                 Table {flashNotification.table}
               </Text>
@@ -588,58 +736,131 @@ const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, route }) 
         </View>
       )}
 
+      {/* Connection warning — without this a dead connection looks exactly like
+          "no pending calls", and a server would never know they are missing work. */}
+      {isOffline && (
+        <View
+          className="flex-row items-center justify-center"
+          style={{
+            backgroundColor: '#7f1d1d',
+            paddingVertical: r.s(6),
+            paddingHorizontal: r.edge,
+            width: '100%',
+          }}
+        >
+          <Text
+            className="text-white font-semibold"
+            style={{ fontSize: r.f(11), width: '100%', textAlign: 'center' }}
+            allowFontScaling={false}
+          >
+            ⚠ No connection — calls may be missed
+          </Text>
+        </View>
+      )}
+
       {/* Notifications List */}
-      <ScrollView 
-        className="flex-1 px-4 py-4"
+      <ScrollView
+        className="flex-1"
+        style={{ paddingHorizontal: r.edge }}
+        contentContainerStyle={{ paddingVertical: r.s(12) }}
         showsVerticalScrollIndicator={false}
       >
-        {notifications.map((notification) => (
+        {/* Hide the row whose flash card is currently up so the same
+            notification isn't visible twice at once. */}
+        {notifications.filter(n => n.id !== flashNotification?.id).map((notification) => (
           <Swipeable
             key={notification.id}
             renderRightActions={(progress, dragX) => renderRightActions(notification.id, progress, dragX)}
-            onSwipeableOpen={() => handleSwipeDelete(notification.id)}
             overshootRight={false}
             rightThreshold={40}
           >
           <TouchableOpacity
             onPress={() => handleNotificationPress(notification)}
             activeOpacity={0.7}
-            className={`bg-black border-2 ${getNotificationBorderColor(notification.type)} rounded-2xl p-4 mb-4`}
+            className={`bg-black border-2 ${getNotificationBorderColor(notification.type)}`}
+            style={{ borderRadius: r.s(16), padding: r.s(14), marginBottom: r.s(12) }}
           >
-            {/* Notification Header */}
-            <View className="flex-row items-center justify-between mb-3">
-              <View className="flex-row items-center flex-1">
-                <Text className="text-xl mr-3">{getNotificationIcon(notification.type)}</Text>
-                <View className="flex-1">
-                  {notification.title && (
-                    <Text className="text-white text-base font-semibold">
-                      {notification.title}
-                    </Text>
-                  )}
-                  {notification.body && (
-                    <Text className="text-gray-300 text-sm mt-1">
-                      {notification.body}
-                    </Text>
-                  )}
-                  {!notification.title && !notification.body && (
-                    <Text className="text-white text-base font-semibold">
-                      {notification.message}
-                    </Text>
-                  )}
-                </View>
-              </View>
+            {/* Row 1: icon + table pill. Kept deliberately free of long text so
+                nothing competes for width with the message below. */}
+            <View className="flex-row items-center justify-between" style={{ marginBottom: r.s(8) }}>
+              <Text style={{ fontSize: r.f(18) }} allowFontScaling={false}>
+                {getNotificationIcon(notification.type)}
+              </Text>
               {notification.table !== 'N/A' && notification.table !== 'System' && (
-                <View className="bg-gold rounded-lg px-3 py-1">
-                  <Text className="text-black text-sm font-bold">{notification.table}</Text>
+                <View
+                  className="bg-gold items-center justify-center"
+                  style={{
+                    borderRadius: r.s(8),
+                    paddingVertical: r.s(5),
+                    flexShrink: 0,
+                    // EXPLICIT width — `minWidth` was not enough, the pill still
+                    // sized itself from the ROM's short measurement and the child
+                    // inherited it, rendering "B01" as "B0".
+                    width: r.s(18) + String(notification.table).length * r.f(9),
+                  }}
+                >
+                  <Text
+                    className="text-black font-bold"
+                    style={{ fontSize: r.f(12), width: '100%', textAlign: 'center' }}
+                    allowFontScaling={false}
+                  >
+                    {notification.table}
+                  </Text>
                 </View>
               )}
             </View>
 
-           
+            {/* Row 2: title + message get the FULL card width. Previously they
+                shared a row with the icon and pill, which squeezed the column so
+                far that the text neither fitted nor wrapped. No numberOfLines —
+                on a watch it is better to wrap than to silently lose words. */}
+            {notification.title && (
+              <Text
+                className="text-white font-semibold"
+                style={{ fontSize: r.f(13), width: '100%', lineHeight: r.f(17) }}
+                allowFontScaling={false}
+              >
+                {notification.title}
+              </Text>
+            )}
+            {notification.body && (
+              <Text
+                className="text-gray-300"
+                style={{ fontSize: r.f(12), marginTop: r.s(3), width: '100%', lineHeight: r.f(16) }}
+                allowFontScaling={false}
+              >
+                {notification.body}
+              </Text>
+            )}
+            {!notification.title && !notification.body && (
+              <Text
+                className="text-white font-semibold"
+                style={{ fontSize: r.f(13), width: '100%', lineHeight: r.f(17) }}
+                allowFontScaling={false}
+              >
+                {notification.message}
+              </Text>
+            )}
 
-            {/* Time and Source */}
-            <View className="flex-row items-center justify-between">
-              <Text className="text-gray-500 text-sm">🕐 {notification.time}</Text>
+            <View style={{ height: r.s(8) }} />
+
+            {/* Time — emoji split into its own Text so the clock glyph cannot
+                skew measurement of the label and truncate "1 min ago" → "1 min". */}
+            {/* This ROM under-measures any Text that sizes to its own content
+                and drops the final character ("ago" -> "ag"). Giving the label
+                flex:1 makes it width-constrained instead of shrink-wrapped,
+                which renders it in full. */}
+            <View className="flex-row items-center" style={{ width: '100%' }}>
+              <Text style={{ fontSize: r.f(11), marginRight: r.s(5) }} allowFontScaling={false}>
+                🕐
+              </Text>
+              <Text
+                className="text-gray-400"
+                style={{ fontSize: r.f(12), flex: 1 }}
+                allowFontScaling={false}
+              >
+                {notification.time}
+              </Text>
             </View>
           </TouchableOpacity>
           </Swipeable>
@@ -647,9 +868,13 @@ const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, route }) 
 
         {/* Empty State (if no notifications) */}
         {notifications.length === 0 && (
-          <View className="flex-1 items-center justify-center py-16">
-            <Text className="text-6xl mb-4">✓</Text>
-            <Text className="text-gray-400 text-lg text-center">
+          <View className="flex-1 items-center justify-center w-full" style={{ paddingVertical: r.hp(12) }}>
+            <Text style={{ fontSize: r.f(52), marginBottom: r.s(12) }} allowFontScaling={false}>✓</Text>
+            <Text
+              className="text-gray-400"
+              style={{ fontSize: r.f(15), width: '100%', textAlign: 'center' }}
+              allowFontScaling={false}
+            >
               No pending notifications
             </Text>
           </View>

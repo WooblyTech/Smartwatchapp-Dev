@@ -1,5 +1,22 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
+    <!-- Opt OUT of Android screen-compatibility mode.
+         `requiresSmallestWidthDp` is the documented way to do this: it declares
+         the smallest width the app supports, and the system then renders at the
+         device's NATIVE resolution instead of emulating a 320x480 screen and
+         scaling it (which is what shrank the UI to ~88% and pinned it top-left).
+         Value is deliberately low so every watch panel qualifies.
+         NOTE: compatibleWidthLimitDp / largestWidthLimitDp are intentionally
+         absent — either of them would re-enable compatibility scaling. -->
+    <supports-screens
+        android:requiresSmallestWidthDp="200"
+        android:smallScreens="true"
+        android:normalScreens="true"
+        android:largeScreens="true"
+        android:xlargeScreens="true"
+        android:anyDensity="true"
+        android:resizeable="true" />
+
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     
@@ -19,6 +36,20 @@
     <uses-permission android:name="android.permission.TURN_SCREEN_ON" />
     <uses-permission android:name="android.permission.DISABLE_KEYGUARD" />
 
+    <!-- Full screen intent (required Android 14+) -->
+    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
+
+    <!-- Foreground service (keeps FCM alive) -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+
+    <!-- Boot completed - re-establish subscriptions after reboot -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+
+    <!-- Display over other apps - lets the app take over the screen for an
+         incoming service call, WhatsApp-call style, even from the background -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+
     <application
       android:name=".MainApplication"
       android:label="@string/app_name"
@@ -28,13 +59,24 @@
       android:theme="@style/AppTheme"
       android:usesCleartextTraffic="${usesCleartextTraffic}"
       android:networkSecurityConfig="@xml/network_security_config"
+      android:resizeableActivity="true"
       android:supportsRtl="true">
+
+      <!-- Opt out of OEM compatibility scaling/letterboxing. Without these the
+           ROM renders the app into a ~88% surface pinned top-left, leaving the
+           right and bottom of the panel unpainted. -->
+      <meta-data android:name="android.max_aspect" android:value="10.0" />
+      <meta-data android:name="android.allow_multiple_resumed_activities" android:value="true" />
+      <meta-data android:name="android.vendor.full_screen" android:value="true" />
+      <meta-data android:name="android.notch_support" android:value="true" />
       <activity
         android:name=".MainActivity"
         android:label="@string/app_name"
         android:configChanges="keyboard|keyboardHidden|orientation|screenLayout|screenSize|smallestScreenSize|uiMode"
         android:launchMode="singleTask"
         android:windowSoftInputMode="adjustResize"
+        android:showWhenLocked="true"
+        android:turnScreenOn="true"
         android:exported="true">
         <intent-filter>
             <action android:name="android.intent.action.MAIN" />
@@ -50,5 +92,15 @@
           <action android:name="com.google.firebase.MESSAGING_EVENT" />
         </intent-filter>
       </service>
+
+      <!-- Boot receiver - restores FCM state after device reboot -->
+      <receiver
+        android:name=".BootReceiver"
+        android:exported="true">
+        <intent-filter>
+          <action android:name="android.intent.action.BOOT_COMPLETED" />
+          <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+        </intent-filter>
+      </receiver>
     </application>
 </manifest>

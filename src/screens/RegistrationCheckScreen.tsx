@@ -1,9 +1,30 @@
 import React, { useEffect, useState } from 'react';
-import { View, Text, ActivityIndicator, TouchableOpacity } from 'react-native';
+import { View, Text, ActivityIndicator, TouchableOpacity, NativeModules, Platform } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { getAndroidId } from '../utils/deviceUtils';
 import ApiService from '../services/api';
 import FCMService from '../services/fcmService';
+import { useResponsive } from '../utils/responsive';
+
+const { BatteryOptimizationModule } = NativeModules;
+
+const requestBackgroundPermissions = async () => {
+  if (Platform.OS !== 'android' || !BatteryOptimizationModule) return;
+
+  // Battery optimization exemption — keeps FCM alive when screen is off
+  try {
+    await BatteryOptimizationModule.requestIgnoreBatteryOptimizations?.();
+  } catch {}
+
+  // "Display over other apps" — lets a service call take over the screen
+  // (WhatsApp-call style) even when the app is in the background.
+  try {
+    const canOverlay = await BatteryOptimizationModule.canDrawOverlays?.();
+    if (!canOverlay) {
+      await BatteryOptimizationModule.requestOverlayPermission?.();
+    }
+  } catch {}
+};
 
 interface RegistrationCheckScreenProps {
   navigation: any;
@@ -20,7 +41,8 @@ interface RegistrationCheckScreenProps {
  */
 const RegistrationCheckScreen: React.FC<RegistrationCheckScreenProps> = ({ navigation }) => {
   console.log('RegistrationCheckScreen: Component rendered');
-  
+
+  const r = useResponsive();
   const [status, setStatus] = useState<'checking' | 'registered' | 'not_registered' | 'error'>('checking');
   const [message, setMessage] = useState('Checking registration...');
   const [androidId, setAndroidId] = useState<string>('');
@@ -28,6 +50,7 @@ const RegistrationCheckScreen: React.FC<RegistrationCheckScreenProps> = ({ navig
 
   useEffect(() => {
     console.log('RegistrationCheckScreen: useEffect - starting registration check');
+    requestBackgroundPermissions();
     checkRegistration();
   }, []);
 
@@ -150,48 +173,92 @@ const RegistrationCheckScreen: React.FC<RegistrationCheckScreenProps> = ({ navig
   };
 
   return (
-    <View className="flex-1 bg-black items-center justify-center px-6">
+    <View
+      className="flex-1 bg-black items-center justify-center"
+      // style={{ paddingHorizontal: r.edge }}
+    >
       {/* App Logo/Icon */}
-      <View className="w-24 h-24 bg-gold rounded-full items-center justify-center mb-8">
-        <Text className="text-4xl">{getStatusIcon()}</Text>
+      <View
+        className="bg-gold items-center justify-center"
+        style={{
+          width: r.s(88),
+          height: r.s(88),
+          borderRadius: r.s(88) / 2,
+          marginBottom: r.s(20),
+        }}
+      >
+        <Text style={{ fontSize: r.f(34) }}>{getStatusIcon()}</Text>
       </View>
 
-      {/* App Title */}
-      <Text className="text-3xl font-bold text-gold mb-3 text-center">
-       LUXEGENIE Smartwatch
+      {/* App Title — width-constrained so this ROM cannot drop the last glyph */}
+      <Text
+        className="font-bold text-gold"
+        style={{ fontSize: r.f(20), marginBottom: r.s(8), width: '100%', textAlign: 'center' }}
+        allowFontScaling={false}
+      >
+        LUXEGENIE Smartwatch
       </Text>
-      
-      <Text className="text-base text-gray-400 mb-10 text-center">
-        LUXEGENIE Smartwatch Registration Check
+
+      <Text
+        className="text-gray-400"
+        style={{ fontSize: r.f(12), marginBottom: r.s(20), width: '100%', textAlign: 'center' }}
+        allowFontScaling={false}
+      >
+        Restaurant Service Alerts
       </Text>
 
       {/* Status Message */}
-      <View className="items-center mb-10">
+      <View className="items-center" style={{ marginBottom: r.s(24) }}>
         {status === 'checking' && (
-          <ActivityIndicator size="large" color="#D4AF37" className="mb-6" />
+          <ActivityIndicator size="large" color="#D4AF37" style={{ marginBottom: r.s(16) }} />
         )}
-        
-        <Text className={`text-lg font-semibold ${getStatusColor()} text-center px-8`}>
+
+        <Text
+          className={`font-semibold ${getStatusColor()}`}
+          style={{ fontSize: r.f(14), width: '100%', textAlign: 'center' }}
+          allowFontScaling={false}
+        >
           {message}
         </Text>
       </View>
 
       {/* Registration Failed - Show Android ID */}
       {(status === 'not_registered' || status === 'error') && androidId && (
-        <View className="w-full mb-8">
+        <View className="w-full" style={{ marginBottom: r.s(20) }}>
           {/* Android ID Card */}
-          <View className="bg-gold/10 border-2 border-gold rounded-3xl p-6 mb-6">
-            <Text className="text-sm text-gold mb-3 text-center font-semibold">
+          <View
+            className="bg-gold/10 border-gold"
+            style={{
+              borderWidth: r.s(2),
+              borderRadius: r.s(20),
+              padding: r.s(16),
+              marginBottom: r.s(16),
+            }}
+          >
+            <Text
+              className="text-gold font-semibold"
+              style={{ fontSize: r.f(11), marginBottom: r.s(8), width: '100%', textAlign: 'center' }}
+              allowFontScaling={false}
+            >
               ANDROID ID
             </Text>
-            <Text className="text-lg text-gold font-mono text-center font-bold" selectable>
+            <Text
+              className="text-gold font-mono font-bold"
+              style={{ fontSize: r.f(14), width: '100%', textAlign: 'center' }}
+              allowFontScaling={false}
+              selectable
+            >
               {androidId}
             </Text>
           </View>
 
           {/* Contact Message */}
-          <View className="px-4">
-            <Text className="text-base text-gray-300 text-center leading-6">
+          <View style={{ paddingHorizontal: r.s(12) }}>
+            <Text
+              className="text-gray-300"
+              style={{ fontSize: r.f(12), lineHeight: r.f(18), width: '100%', textAlign: 'center' }}
+              allowFontScaling={false}
+            >
               Please contact{'\n'}
               <Text className="text-gold font-bold">Woobly Private Limited</Text>
               {'\n'}for Watch Registration
@@ -202,13 +269,18 @@ const RegistrationCheckScreen: React.FC<RegistrationCheckScreenProps> = ({ navig
 
       {/* Error/Not Registered Actions */}
       {(status === 'error' || status === 'not_registered') && (
-        <View className="mt-6 w-full max-w-xs">
+        <View className="w-full" style={{ marginTop: r.s(8), maxWidth: r.s(240) }}>
           <TouchableOpacity
-            className="bg-gold rounded-2xl h-14 items-center justify-center"
+            className="bg-gold items-center justify-center"
+            style={{ borderRadius: r.s(16), height: r.s(52) }}
             onPress={checkRegistration}
             activeOpacity={0.8}
           >
-            <Text className="text-black text-lg font-bold">
+            <Text
+              className="text-black font-bold"
+              style={{ fontSize: r.f(16), width: '100%', textAlign: 'center' }}
+              allowFontScaling={false}
+            >
               Retry
             </Text>
           </TouchableOpacity>

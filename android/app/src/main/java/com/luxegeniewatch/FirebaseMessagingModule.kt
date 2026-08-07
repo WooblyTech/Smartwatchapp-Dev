@@ -7,6 +7,7 @@ import com.facebook.react.modules.core.DeviceEventManagerModule
 import com.google.firebase.messaging.FirebaseMessaging
 import com.google.android.gms.tasks.OnCompleteListener
 import android.util.Log
+import org.json.JSONArray
 import org.json.JSONObject
 
 class FirebaseMessagingModule(reactContext: ReactApplicationContext) : ReactContextBaseJavaModule(reactContext) {
@@ -14,16 +15,27 @@ class FirebaseMessagingModule(reactContext: ReactApplicationContext) : ReactCont
     companion object {
         private const val TAG = "FirebaseMessagingModule"
         private const val PREFS_NAME = "fcm_notifications"
-        private const val KEY_PENDING_NOTIFICATION = "pending_notification_json"
+        private const val KEY_PENDING_QUEUE = "pending_notifications_queue"
+        private const val MAX_QUEUE = 50
 
         fun savePendingNotification(context: Context, payload: Map<String, String>) {
             try {
-                val json = JSONObject(payload).toString()
-                context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                    .edit()
-                    .putString(KEY_PENDING_NOTIFICATION, json)
-                    .apply()
-                Log.d(TAG, "Saved pending notification payload")
+                val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                val existing = prefs.getString(KEY_PENDING_QUEUE, null)
+                val array = if (existing.isNullOrEmpty()) JSONArray() else JSONArray(existing)
+                array.put(JSONObject(payload))
+
+                // Keep only the most recent MAX_QUEUE entries.
+                val capped = if (array.length() > MAX_QUEUE) {
+                    val trimmed = JSONArray()
+                    for (i in array.length() - MAX_QUEUE until array.length()) trimmed.put(array.get(i))
+                    trimmed
+                } else {
+                    array
+                }
+
+                prefs.edit().putString(KEY_PENDING_QUEUE, capped.toString()).apply()
+                Log.d(TAG, "Saved pending notification (queue size ${capped.length()})")
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to save pending notification payload", e)
             }
@@ -143,23 +155,58 @@ class FirebaseMessagingModule(reactContext: ReactApplicationContext) : ReactCont
     /**
      * Read and clear any pending notification payload captured before JS was ready.
      */
+    /** Backward-compatible: returns the oldest queued notification and removes it. */
     @ReactMethod
     fun consumePendingNotification(promise: Promise) {
         try {
             val prefs = reactApplicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            val jsonString = prefs.getString(KEY_PENDING_NOTIFICATION, null)
+            val jsonString = prefs.getString(KEY_PENDING_QUEUE, null)
 
             if (jsonString.isNullOrEmpty()) {
                 promise.resolve(null)
                 return
             }
 
-            val payload = mapFromJson(jsonString)
-            prefs.edit().remove(KEY_PENDING_NOTIFICATION).apply()
-            promise.resolve(toWritableMap(payload))
+            val array = JSONArray(jsonString)
+            if (array.length() == 0) {
+                promise.resolve(null)
+                return
+            }
+
+            val first = array.getJSONObject(0)
+            val rest = JSONArray()
+            for (i in 1 until array.length()) rest.put(array.get(i))
+            prefs.edit().putString(KEY_PENDING_QUEUE, rest.toString()).apply()
+
+            promise.resolve(toWritableMap(mapFromJson(first.toString())))
         } catch (e: Exception) {
             Log.e(TAG, "Failed to consume pending notification", e)
             promise.reject("PENDING_NOTIFICATION_ERROR", "Failed to consume pending notification", e)
+        }
+    }
+
+    /** Drains ALL queued notifications (arrived while the app was closed/backgrounded). */
+    @ReactMethod
+    fun consumePendingNotifications(promise: Promise) {
+        try {
+            val prefs = reactApplicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val jsonString = prefs.getString(KEY_PENDING_QUEUE, null)
+
+            val result = Arguments.createArray()
+            if (jsonString.isNullOrEmpty()) {
+                promise.resolve(result)
+                return
+            }
+
+            val array = JSONArray(jsonString)
+            for (i in 0 until array.length()) {
+                result.pushMap(toWritableMap(mapFromJson(array.getJSONObject(i).toString())))
+            }
+            prefs.edit().remove(KEY_PENDING_QUEUE).apply()
+            promise.resolve(result)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to consume pending notifications", e)
+            promise.reject("PENDING_NOTIFICATIONS_ERROR", "Failed to consume pending notifications", e)
         }
     }
 

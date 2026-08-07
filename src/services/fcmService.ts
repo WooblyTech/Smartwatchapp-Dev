@@ -210,6 +210,32 @@ class FCMService {
   }
 
   /**
+   * Drain ALL pending notifications captured natively while the app was
+   * closed or backgrounded. Returns them oldest-first.
+   */
+  async consumePendingNotifications(): Promise<any[]> {
+    try {
+      if (!FirebaseMessaging || !FirebaseMessaging.consumePendingNotifications) {
+        // Fall back to the single-item API if the queue method isn't available.
+        const single = await this.consumePendingNotification();
+        return single ? [single] : [];
+      }
+
+      const payloads = await FirebaseMessaging.consumePendingNotifications();
+      if (!Array.isArray(payloads) || payloads.length === 0) {
+        return [];
+      }
+
+      const normalized = payloads.map((p: any) => this.normalizeNotificationPayload(p));
+      console.log('FCM: Consumed', normalized.length, 'pending native notification(s)');
+      return normalized;
+    } catch (error) {
+      console.error('FCM: Error consuming pending notifications:', error);
+      return [];
+    }
+  }
+
+  /**
    * Listen for notification received
    */
   onNotificationReceived(callback: (notification: any) => void): () => void {

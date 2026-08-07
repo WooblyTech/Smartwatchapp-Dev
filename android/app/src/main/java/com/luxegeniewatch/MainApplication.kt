@@ -20,6 +20,7 @@ class MainApplication : Application(), ReactApplication {
           add(FirebaseMessagingPackage())
           add(DeviceInfoPackage())
           add(ScreenWakePackage())
+          add(BatteryOptimizationPackage())
         },
     )
   }

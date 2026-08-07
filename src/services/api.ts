@@ -3,7 +3,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { API_BASE_URL } from '@env';
 
 // API Configuration - Using environment variable
-const BASE_URL =  'https://api.mywoobly.com/api/v1';
+const BASE_URL =  'https://apidev.mywoobly.com/api/v1';
 
 // Default JWT token for smartwatch endpoints
 // Note: This should be configured based on your backend setup
@@ -232,6 +232,55 @@ class ApiService {
         };
       }
       throw error;
+    }
+  }
+
+  /**
+   * Fetch this device's active notifications from the backend (source of truth).
+   * Called on app open / foreground so the dashboard is always accurate even if
+   * an FCM push was missed while the app was backgrounded or killed.
+   */
+  async getActiveNotifications(androidId: string) {
+    try {
+      const response = await this.api.post('/smartwatch/notifications/active', {
+        android_id: androidId,
+      });
+      return response.data; // { success, notifications: [...] }
+    } catch (error) {
+      if (axios.isAxiosError(error)) {
+        console.error('ApiService: getActiveNotifications error:', error.response?.status);
+        return {
+          success: false,
+          notifications: [],
+          message: error.response?.data?.error || 'Failed to fetch notifications',
+        };
+      }
+      throw error;
+    }
+  }
+
+  /** Acknowledge a notification so other watches stop showing it. */
+  async acknowledgeNotification(notificationId: string, serverCode?: string) {
+    try {
+      const response = await this.api.post(
+        `/smartwatch/notifications/${notificationId}/acknowledge`,
+        { server_code: serverCode }
+      );
+      return response.data;
+    } catch (error) {
+      return { success: false };
+    }
+  }
+
+  /** Mark a notification completed. */
+  async completeNotification(notificationId: string) {
+    try {
+      const response = await this.api.post(
+        `/smartwatch/notifications/${notificationId}/complete`
+      );
+      return response.data;
+    } catch (error) {
+      return { success: false };
     }
   }
 

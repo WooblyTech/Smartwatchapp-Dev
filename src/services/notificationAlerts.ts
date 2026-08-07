@@ -49,6 +49,9 @@ class NotificationAlertsService {
   /**
    * Trigger strong vibration for urgent notifications
    * Longer and more noticeable
+   *
+   * NOTE: no in-app sound here on purpose. The FCM notification channel already
+   * plays a tone, so adding one produced a double sound.
    */
   vibrateUrgent(): void {
     this.vibrateForNotification('urgent', 1);

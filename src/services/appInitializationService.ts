@@ -38,10 +38,11 @@ class AppInitializationService {
       
       // Request notification permission (Android 13+)
       await this.requestNotificationPermission();
-      
-      // Consume any pending notifications captured while app was closed
-      await this.consumePendingNotificationsOnStartup();
-      
+
+      // NOTE: pending notifications are drained by DashboardScreen (which owns
+      // the persistent list). We intentionally do NOT consume them here to
+      // avoid a race that could swallow a notification before the list mounts.
+
       this.isInitialized = true;
       console.log('🚀 AppInitialization: App initialization complete');
     } catch (error) {

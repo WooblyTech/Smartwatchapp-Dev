@@ -6,6 +6,8 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import android.os.PowerManager
+import android.provider.Settings
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.facebook.react.ReactApplication
@@ -55,15 +57,48 @@ class MyFirebaseMessagingService : FirebaseMessagingService() {
         
         // Send event to React Native
         sendNotificationToReactNative(title, body, payloadForApp, remoteMessage.from)
-        
-        // Show high-priority notification with vibration
+
+        // Always save the payload so the app can show it once it's in the foreground
+        FirebaseMessagingModule.savePendingNotification(applicationContext, payloadForApp)
+
+        // WhatsApp-call-style takeover: bring the app to the foreground over
+        // everything. Requires the "Display over other apps" permission to work
+        // from the background on Android 10+.
+        launchAlertActivity(payloadForApp)
+
+        // Show high-priority notification with vibration (fallback + tray entry)
         if (title != null || body != null) {
             showNotification(
-                title ?: "Notification", 
+                title ?: "Notification",
                 body ?: "You have a new message",
                 priority,
                 payloadForApp
             )
+        }
+    }
+
+    private fun launchAlertActivity(payload: Map<String, String>) {
+        try {
+            val canOverlay = Build.VERSION.SDK_INT < Build.VERSION_CODES.Q ||
+                Settings.canDrawOverlays(applicationContext)
+            if (!canOverlay) {
+                Log.w("FCM", "No overlay permission — relying on full-screen intent instead")
+                return
+            }
+            val intent = Intent(this, MainActivity::class.java).apply {
+                addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                    Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+                )
+                for ((key, value) in payload) putExtra(key, value)
+                putExtra("notification_tap_source", "fcm_fullscreen_alert")
+            }
+            startActivity(intent)
+            Log.d("FCM", "Launched full-screen alert activity")
+        } catch (e: Exception) {
+            Log.e("FCM", "Failed to launch alert activity: ${e.message}")
         }
     }
 
@@ -148,9 +183,20 @@ class MyFirebaseMessagingService : FirebaseMessagingService() {
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setFullScreenIntent(pendingIntent, true) // Show as heads-up notification
         
+        // Wake the screen so notification is visible even when display is off
+        val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
+        val wakeLock = powerManager.newWakeLock(
+            @Suppress("DEPRECATION")
+            PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP or PowerManager.ON_AFTER_RELEASE,
+            "LuxegenieWatch::FCMScreenWake"
+        )
+        wakeLock.acquire(10_000L)
+
         // Show notification
         notificationManager.notify(System.currentTimeMillis().toInt(), notificationBuilder.build())
         Log.d("FCM", "Notification displayed: $title - $body (Priority: $priority)")
+
+        wakeLock.release()
     }
     
     // Helper data class for tuple
