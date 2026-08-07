@@ -427,6 +427,17 @@ const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, route }) 
       notification.data?.sent_at || notification.data?.timestamp || notification.timestamp
     ) || now;
 
+    // Tapping a system-rendered tray notification launches the app with only
+    // the FCM *data* payload — `title`/`body` live in the notification block and
+    // are not included. Rendering that produced a blank "New notification" card
+    // alongside the real one. Such a payload carries nothing displayable, and
+    // the REST sync supplies the genuine notification, so drop it here.
+    const hasDisplayableContent = Boolean(notification.title || notification.body);
+    if (!hasDisplayableContent) {
+      console.log('DashboardScreen: Ignoring payload with no title/body (tray tap)');
+      return;
+    }
+
     const notificationId =
       notification.data?.notification_id ||
       notification.data?.['google.message_id'] ||
