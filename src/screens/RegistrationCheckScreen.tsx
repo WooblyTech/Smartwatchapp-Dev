@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { View, Text, ActivityIndicator, TouchableOpacity, NativeModules, Platform } from 'react-native';
+import { View, Text, ActivityIndicator, TouchableOpacity, NativeModules, Platform, ScrollView } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { getAndroidId } from '../utils/deviceUtils';
 import ApiService from '../services/api';
@@ -173,9 +173,20 @@ const RegistrationCheckScreen: React.FC<RegistrationCheckScreenProps> = ({ navig
   };
 
   return (
-    <View
-      className="flex-1 bg-black items-center justify-center"
-      // style={{ paddingHorizontal: r.edge }}
+    // Scrollable: with the Android ID card and contact text visible this screen
+    // is taller than the watch panel, so the Retry button was cut off the bottom
+    // with no way to reach it.
+    <ScrollView
+      className="flex-1 bg-black"
+      style={{ width: '100%' }}
+      contentContainerStyle={{
+        flexGrow: 1,
+        alignItems: 'center',
+        justifyContent: 'center',
+        paddingHorizontal: r.edge,
+        paddingVertical: r.s(16),
+      }}
+      showsVerticalScrollIndicator={false}
     >
       {/* App Logo/Icon */}
       <View
@@ -187,7 +198,7 @@ const RegistrationCheckScreen: React.FC<RegistrationCheckScreenProps> = ({ navig
           marginBottom: r.s(20),
         }}
       >
-        <Text style={{ fontSize: r.f(34) }}>{getStatusIcon()}</Text>
+        <Text style={{ fontSize: r.f(34) }} allowFontScaling={false}>{getStatusIcon()}</Text>
       </View>
 
       {/* App Title — width-constrained so this ROM cannot drop the last glyph */}
@@ -207,8 +218,10 @@ const RegistrationCheckScreen: React.FC<RegistrationCheckScreenProps> = ({ navig
         Restaurant Service Alerts
       </Text>
 
-      {/* Status Message */}
-      <View className="items-center" style={{ marginBottom: r.s(24) }}>
+      {/* Status Message — parent must be full width, otherwise `items-center`
+          shrink-wraps it and the child's width:'100%' resolves against a box
+          too narrow to fit the text ("Smartwatch not registered" was cut). */}
+      <View className="items-center w-full" style={{ marginBottom: r.s(24) }}>
         {status === 'checking' && (
           <ActivityIndicator size="large" color="#D4AF37" style={{ marginBottom: r.s(16) }} />
         )}
@@ -286,7 +299,7 @@ const RegistrationCheckScreen: React.FC<RegistrationCheckScreenProps> = ({ navig
           </TouchableOpacity>
         </View>
       )}
-    </View>
+    </ScrollView>
   );
 };
 

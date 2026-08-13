@@ -134,7 +134,7 @@ curl -X POST "YOUR_SERVER_ENDPOINT/send-notification" \
 1. Update version in `android/app/build.gradle`:
    ```gradle
    versionCode 2
-   versionName "1.1.0"
+   versionName "1.0.1"
    ```
 2. Rebuild: `./android/gradlew assembleRelease -p android`
 3. Test thoroughly
